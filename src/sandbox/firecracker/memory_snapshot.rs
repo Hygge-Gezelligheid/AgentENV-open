@@ -84,49 +84,111 @@ pub(super) async fn save_paused_memory(
     })
 }
 
-/// Write dirty pages into a disposable sparse upper inside `parent_dir`.
+/// Promote newly created snapshot layers into `runtime_dir/mem_overlaybd` and
+/// advance `base_layers` without mutating any writable upper file.
 ///
-/// Because the staging files do not back the running VM or any committed
-/// baseline, any read/write/ENOSPC failure is recoverable and dropping the
-/// returned [`tempfile::TempDir`] removes all partial files automatically.
-async fn stage_dirty_memory_to_disposable_upper(
-    pid: Pid,
-    dirty: &DirtyMemoryRanges,
-    parent_dir: &Path,
-) -> Result<tempfile::TempDir> {
-    tokio::fs::create_dir_all(parent_dir)
-        .await
-        .with_context(|| format!("prepare memory staging parent {}", parent_dir.display()))?;
-    let stage_dir = tempfile::Builder::new()
-        .prefix("delta-stage-")
-        .tempdir_in(parent_dir)
-        .context("create disposable memory delta staging directory")?;
-    let staged_upper = stage_dir.path().join("upper.data");
-    let virtual_size = checked_i64_to_u64(dirty.memory_size, "memory_size")?;
-    prepare_sparse_memory_upper(&staged_upper, virtual_size)?;
-    write_dirty_memory_to_sparse_upper(pid, dirty, &staged_upper)
-        .await
-        .map_err(|error| anyhow::Error::from(SandboxCaptureError::recoverable(error.into())))?;
-    Ok(stage_dir)
+/// Unchanged runtime layers stay in place (O(1) per new layer). Any failure or
+/// cancellation before `*base_layers = next` cleans up newly created links and
+/// leaves the prior baseline intact and recoverable.
+async fn advance_runtime_memory_baseline(
+    runtime_dir: &Path,
+    snapshot_dir: &Path,
+    snapshot_layers: &LayerChain,
+    base_layers: &mut LayerChain,
+) -> Result<()> {
+    let mem_dir = runtime_dir.join("mem_overlaybd");
+    tokio::fs::create_dir_all(&mem_dir).await?;
+    let snapshot_root =
+        std::fs::canonicalize(snapshot_dir).unwrap_or_else(|_| snapshot_dir.to_path_buf());
+    let runtime_root =
+        std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+
+    let existing_runtime: std::collections::HashMap<uuid::Uuid, PathBuf> = base_layers
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            let LayerSource::File(file) = layer else {
+                return None;
+            };
+            let resolved = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
+            resolved
+                .starts_with(&runtime_root)
+                .then_some((file.uuid, file.path.clone()))
+        })
+        .collect();
+
+    let mut next = snapshot_layers.clone();
+    let mut created = Vec::new();
+    let prepare = async {
+        for layer in &mut next.layers {
+            let LayerSource::File(file) = layer else {
+                continue;
+            };
+            let resolved = std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
+            if !resolved.starts_with(&snapshot_root) {
+                continue;
+            }
+            if let Some(existing_path) = existing_runtime.get(&file.uuid) {
+                file.path = existing_path.clone();
+                continue;
+            }
+            let dest = mem_dir.join(format!("layer-{}.commit", file.uuid));
+            if !dest.exists() {
+                if let Err(err) = tokio::fs::hard_link(&resolved, &dest).await {
+                    if err.raw_os_error() == Some(nix::libc::EXDEV) {
+                        tokio::fs::copy(&resolved, &dest).await?;
+                    } else {
+                        return Err(err.into());
+                    }
+                }
+                created.push(dest.clone());
+            }
+            file.path = dest;
+        }
+        let config_path = runtime_dir.join("mem_image.json");
+        if config_path.exists() {
+            let mut image = load_image_config(&config_path)?;
+            let projected = next.to_runtime_config();
+            image.lowers = projected.lowers;
+            image.repo_blob_url = projected.repo_blob_url;
+            write_image_config(&config_path, &image, "advanced memory base")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    if let Err(err) = prepare {
+        for path in created {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return Err(err);
+    }
+
+    let previous: Vec<_> = base_layers
+        .layers
+        .iter()
+        .filter_map(|layer| layer.path().map(Path::to_path_buf))
+        .collect();
+    *base_layers = next;
+    let cleanup_anchor = runtime_dir.join("mem_image.json");
+    remove_replaced_memory_layers(&cleanup_anchor, &previous, base_layers).await;
+    Ok(())
 }
 
 /// Capture an independent memory snapshot.
 ///
-/// When `advance_baseline_dir` is `Some(runtime_dir)`, dirty pages are staged
-/// into a disposable sparse upper first (so disk-full or read failures remain
-/// recoverable and leave the prior baseline intact), then committed into the
-/// sandbox's runtime-local sparse memory upper (`runtime_dir/mem_image.json`)
-/// and sealed via [`commit_memory_upper`] so the caller can safely CLEAR
-/// Firecracker's dirty bitmap afterwards and let subsequent Local snapshots
-/// export only new deltas.
-/// Otherwise, an already-resumed paused upper is sealed once and later captures
-/// write independent sibling deltas.
+/// An already-resumed paused upper is sealed once. When `advance_baseline` is
+/// set on a Local snapshot, the newly sealed delta (or compacted layer) is
+/// hardlinked into `runtime_memory_dir/mem_overlaybd` and `base_layers` is
+/// advanced only after export succeeds so the caller can safely CLEAR
+/// Firecracker's dirty bitmap afterwards.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn capture_memory_snapshot(
     pid: Pid,
     dirty: &DirtyMemoryRanges,
     base_image_config_path: Option<&Path>,
-    advance_baseline_dir: Option<&Path>,
+    runtime_memory_dir: &Path,
+    advance_baseline: bool,
     snapshot_dir: &Path,
     overlaybd_global_config_path: &Path,
     memory_encoding: OverlaybdCompactOutput,
@@ -136,95 +198,15 @@ pub(super) async fn capture_memory_snapshot(
     base_layers: &mut LayerChain,
 ) -> Result<SnapshotMemoryArtifacts> {
     let compute_digest = placement == SnapshotPlacement::Distributed;
-    let was_upper_needs_sealing = *upper_needs_sealing;
-    let runtime_config_path = advance_baseline_dir.map(|dir| dir.join("mem_image.json"));
-    let effective_config_path = if was_upper_needs_sealing {
-        base_image_config_path
-    } else {
-        runtime_config_path.as_deref().or(base_image_config_path)
-    };
-    let commit_into_runtime = advance_baseline_dir.is_some() || was_upper_needs_sealing;
-    let virtual_size = checked_i64_to_u64(dirty.memory_size, "memory_size")?;
-    let mut reset_upper_on_recoverable_commit_err: Option<PathBuf> = None;
-
-    let mut image = if was_upper_needs_sealing {
+    let sealed_paused_upper = *upper_needs_sealing;
+    let mut image = if *upper_needs_sealing {
         let config_path = base_image_config_path.context("paused memory config path missing")?;
         let image = load_image_config(config_path)?;
         let upper = PathBuf::from(&image.upper.data);
         write_dirty_memory_to_sparse_upper(pid, dirty, &upper).await?;
         image
-    } else if let Some(runtime_dir) = advance_baseline_dir {
-        let config_path = runtime_config_path.as_deref().unwrap();
-        if !config_path.exists() {
-            let upper = runtime_dir.join("mem_overlaybd/upper.data");
-            let upper_parent = upper.parent().context("memory upper has no parent")?;
-            let stage_dir =
-                stage_dirty_memory_to_disposable_upper(pid, dirty, upper_parent).await?;
-            let roots = base_image_config_path
-                .map(|path| runtime_owned_roots_for_live_config(owned_roots, path))
-                .unwrap_or_default();
-            let layers = rewrite_lowers_with_runtime_roots(
-                base_layers,
-                overlaybd_global_config_path,
-                runtime_dir,
-                None,
-                "mem_compacted.commit",
-                &roots,
-                OverlaybdCompactOutput::Raw,
-                false,
-            )
-            .await?
-            .0;
-            let staged_upper = stage_dir.path().join("upper.data");
-            let staged_index = staged_upper.with_extension("index");
-            let upper_index = upper.with_extension("index");
-            tokio::fs::rename(&staged_upper, &upper)
-                .await
-                .with_context(|| format!("install staged memory upper {}", upper.display()))?;
-            tokio::fs::rename(&staged_index, &upper_index)
-                .await
-                .with_context(|| {
-                    format!("install staged memory index {}", upper_index.display())
-                })?;
-            let mut image = layers.to_runtime_config();
-            image.upper = UpperConfig {
-                data: upper.display().to_string(),
-                index: upper_index.display().to_string(),
-                mode: Some(UpperMode::Sparse),
-                ..Default::default()
-            };
-            image.result_file.clear();
-            write_image_config(config_path, &image, "paused memory")?;
-            *base_layers = layers;
-            reset_upper_on_recoverable_commit_err = Some(upper);
-            image
-        } else {
-            let image = load_image_config(config_path)?;
-            let upper = PathBuf::from(&image.upper.data);
-            let upper_parent = upper.parent().context("memory upper has no parent")?;
-            let stage_dir =
-                stage_dirty_memory_to_disposable_upper(pid, dirty, upper_parent).await?;
-            let staged_upper = stage_dir.path().join("upper.data");
-            let staged_index = staged_upper.with_extension("index");
-            let upper_index = upper.with_extension("index");
-            async {
-                tokio::fs::rename(&staged_upper, &upper)
-                    .await
-                    .with_context(|| format!("install staged memory upper {}", upper.display()))?;
-                tokio::fs::rename(&staged_index, &upper_index)
-                    .await
-                    .with_context(|| {
-                        format!("install staged memory index {}", upper_index.display())
-                    })?;
-                Ok::<(), anyhow::Error>(())
-            }
-            .await
-            .map_err(|error| anyhow::Error::from(SandboxCaptureError::terminal(error)))?;
-            reset_upper_on_recoverable_commit_err = Some(upper);
-            image
-        }
     } else if compute_digest {
-        effective_config_path
+        base_image_config_path
             .map(load_image_config)
             .transpose()?
             .unwrap_or_default()
@@ -232,13 +214,18 @@ pub(super) async fn capture_memory_snapshot(
         Default::default()
     };
 
-    let roots = effective_config_path
+    let mut roots = base_image_config_path
         .map(|path| runtime_owned_roots_for_live_config(owned_roots, path))
-        .unwrap_or_default();
+        .unwrap_or_else(|| owned_roots.to_vec());
+    let runtime_root = std::fs::canonicalize(runtime_memory_dir)
+        .unwrap_or_else(|_| runtime_memory_dir.to_path_buf());
+    if !roots.contains(&runtime_root) {
+        roots.push(runtime_root.clone());
+    }
 
-    if commit_into_runtime {
-        let config_path = effective_config_path.context("runtime memory config path missing")?;
-        if let Err(error) = commit_memory_upper(
+    if *upper_needs_sealing {
+        let config_path = base_image_config_path.context("paused memory config path missing")?;
+        commit_memory_upper(
             &mut image,
             base_layers,
             config_path,
@@ -246,19 +233,10 @@ pub(super) async fn capture_memory_snapshot(
             &roots,
             compute_digest,
         )
-        .await
-        {
-            if !error.is_terminal() {
-                if let Some(upper) = reset_upper_on_recoverable_commit_err.as_deref() {
-                    let _ = prepare_sparse_memory_upper(upper, virtual_size);
-                }
-            }
-            return Err(error.into());
-        }
+        .await?;
         *upper_needs_sealing = false;
     }
-    if placement == SnapshotPlacement::Distributed && !image.upper.data.is_empty() {
-        let config_path = effective_config_path.context("published memory config path missing")?;
+    if placement == SnapshotPlacement::Distributed {
         let previous: Vec<_> = base_layers
             .layers
             .iter()
@@ -266,10 +244,16 @@ pub(super) async fn capture_memory_snapshot(
             .collect();
         let mut converted = base_layers.clone();
         let mut changed = false;
+        let has_paused_upper = !image.upper.data.is_empty();
         for layer in &mut converted.layers {
             let LayerSource::File(source) = layer else {
                 continue;
             };
+            let resolved =
+                std::fs::canonicalize(&source.path).unwrap_or_else(|_| source.path.clone());
+            if !has_paused_upper && !resolved.starts_with(&runtime_root) {
+                continue;
+            }
             let destination = source.path.with_extension("published.commit");
             let mut temporary = None;
             let Some(mut prepared) = export_sparse_layer(
@@ -295,15 +279,20 @@ pub(super) async fn capture_memory_snapshot(
             changed = true;
         }
         if changed {
-            let projected = converted.to_runtime_config();
-            image.lowers = projected.lowers;
-            image.repo_blob_url = projected.repo_blob_url;
-            write_image_config(config_path, &image, "published memory base")?;
+            if let Some(config_path) = base_image_config_path.filter(|_| has_paused_upper) {
+                let projected = converted.to_runtime_config();
+                image.lowers = projected.lowers;
+                image.repo_blob_url = projected.repo_blob_url;
+                write_image_config(config_path, &image, "published memory base")?;
+            }
             *base_layers = converted;
-            remove_replaced_memory_layers(config_path, &previous, base_layers).await;
+            let cleanup_anchor = base_image_config_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| runtime_memory_dir.join("mem_image.json"));
+            remove_replaced_memory_layers(&cleanup_anchor, &previous, base_layers).await;
         }
     }
-    let delta = if commit_into_runtime {
+    let delta = if sealed_paused_upper {
         None
     } else if placement == SnapshotPlacement::Local && !dirty.ranges.is_empty() {
         let directory = snapshot_dir.join("mem_overlaybd");
@@ -333,6 +322,7 @@ pub(super) async fn capture_memory_snapshot(
         .await?
     };
     let delta_path = delta.as_ref().map(|layer| layer.path.clone());
+    let has_new_delta = delta.is_some();
     let compaction_output = match placement {
         SnapshotPlacement::Local => OverlaybdCompactOutput::Raw,
         SnapshotPlacement::Distributed => memory_encoding,
@@ -349,6 +339,10 @@ pub(super) async fn capture_memory_snapshot(
         compute_digest,
     )
     .await?;
+    if advance_baseline && has_new_delta {
+        advance_runtime_memory_baseline(runtime_memory_dir, snapshot_dir, &layers, base_layers)
+            .await?;
+    }
     if let Some(delta) = delta_path {
         record_sealed_upper_size("memory", &delta, compacted).await;
     }
@@ -683,7 +677,8 @@ mod tests {
                 ranges: Vec::new(),
             },
             Some(&actual),
-            None,
+            temp.path(),
+            false,
             &temp.path().join("snapshot"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -963,7 +958,8 @@ mod tests {
             Pid::this(),
             &clean,
             Some(&config),
-            None,
+            &runtime,
+            false,
             &temp.path().join("first"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -981,7 +977,8 @@ mod tests {
             Pid::this(),
             &dirty,
             Some(&config),
-            None,
+            &runtime,
+            false,
             &temp.path().join("second"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -1026,7 +1023,8 @@ mod tests {
                 Pid::this(),
                 changes,
                 Some(&config),
-                None,
+                &runtime,
+                false,
                 &output,
                 global_config_path,
                 OverlaybdCompactOutput::Raw,
@@ -1166,7 +1164,8 @@ mod tests {
             Pid::this(),
             &dirty1,
             None,
-            Some(&runtime),
+            &runtime,
+            true,
             &temp.path().join("snap1"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -1193,8 +1192,9 @@ mod tests {
         let snap2 = capture_memory_snapshot(
             Pid::this(),
             &dirty2,
-            Some(&runtime.join("mem_image.json")),
-            Some(&runtime),
+            None,
+            &runtime,
+            true,
             &temp.path().join("snap2"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -1206,7 +1206,7 @@ mod tests {
         .await?;
         assert_eq!(snap2.layers.layers.len(), 2);
 
-        // Snapshot 3: cumulative sibling fallback (advance_baseline_dir = None), page 2 = 0x33.
+        // Snapshot 3: cumulative sibling fallback (advance_baseline = false), page 2 = 0x33.
         page.fill(0x33);
         let dirty3 = DirtyMemoryRanges {
             page_size: 4096,
@@ -1220,8 +1220,9 @@ mod tests {
         let snap3 = capture_memory_snapshot(
             Pid::this(),
             &dirty3,
-            Some(&runtime.join("mem_image.json")),
             None,
+            &runtime,
+            false,
             &temp.path().join("snap3"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -1296,7 +1297,8 @@ mod tests {
             Pid::this(),
             &dirty1,
             None,
-            Some(&runtime),
+            &runtime,
+            true,
             &temp.path().join("snap1"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -1307,11 +1309,10 @@ mod tests {
         )
         .await?;
         assert_eq!(layers.layers.len(), 1);
-        let runtime_config = runtime.join("mem_image.json");
 
         // Snapshot 2 (failing): first 4 MiB batch succeeds, second batch fails
-        // to read remote HVA 0 — previously classified as Terminal when writing
-        // directly to the live upper.
+        // to read remote HVA 0 — must remain Recoverable and leave prior
+        // runtime baseline untouched.
         region[4096..4096 + batch_size].fill(0x22);
         let failing_dirty2 = DirtyMemoryRanges {
             page_size: 4096,
@@ -1332,8 +1333,9 @@ mod tests {
         let err = capture_memory_snapshot(
             Pid::this(),
             &failing_dirty2,
-            Some(&runtime_config),
-            Some(&runtime),
+            None,
+            &runtime,
+            true,
             &temp.path().join("snap2-failed"),
             global_config_path,
             OverlaybdCompactOutput::Raw,
@@ -1346,22 +1348,13 @@ mod tests {
         .expect_err("second snapshot with invalid second batch must fail");
         assert!(
             !SandboxCaptureError::from(err).is_terminal(),
-            "staging failure on second advancing Local snapshot must be recoverable"
+            "failure on second advancing Local snapshot must be recoverable"
         );
         assert_eq!(
             layers.layers.len(),
             1,
             "failed second snapshot must preserve prior baseline chain"
         );
-        // Disposable staging directory must have been cleaned up.
-        for entry in fs::read_dir(runtime.join("mem_overlaybd"))? {
-            let name = entry?.file_name();
-            assert!(
-                !name.to_string_lossy().starts_with("delta-stage-"),
-                "leftover staging directory: {}",
-                name.to_string_lossy()
-            );
-        }
 
         // Retry snapshot 2 on the same runtime after resuming without CLEAR.
         let retry_dirty2 = DirtyMemoryRanges {
@@ -1376,8 +1369,9 @@ mod tests {
         let snap2 = capture_memory_snapshot(
             Pid::this(),
             &retry_dirty2,
-            Some(&runtime_config),
-            Some(&runtime),
+            None,
+            &runtime,
+            true,
             &temp.path().join("snap2-retry"),
             global_config_path,
             OverlaybdCompactOutput::Raw,

@@ -196,48 +196,13 @@ fn canonicalized_runtime_owned_roots() -> &'static [PathBuf] {
 // ── FirecrackerSandbox ───────────────────────────────────────────────────────
 
 /// Tracks whether a paused sandbox has dirty memory awaiting CLEAR before
-/// in-place resume, or became unrecoverable after a failed/cancelled clear or
-/// irreversible memory-upper mutation.
+/// in-place resume, or became unrecoverable after a failed/cancelled clear.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum PauseMemoryClearState {
     #[default]
     Idle,
     PendingClear,
     BaselinePoisoned,
-}
-
-fn is_terminal_capture_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<SandboxCaptureError>()
-        .is_some_and(SandboxCaptureError::is_terminal)
-}
-
-/// Poison `state` before polling `op` when `poison_on_cancel` is set so
-/// dropping the future mid-await leaves the instance unresumable. Restores
-/// `Idle` on `Ok` or a recoverable error, and keeps `BaselinePoisoned` on
-/// terminal errors.
-async fn guard_memory_mutation<T>(
-    state: &mut PauseMemoryClearState,
-    poison_on_cancel: bool,
-    op: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    if poison_on_cancel {
-        *state = PauseMemoryClearState::BaselinePoisoned;
-    }
-    match op.await {
-        Ok(value) => {
-            *state = PauseMemoryClearState::Idle;
-            Ok(value)
-        }
-        Err(error) => {
-            if is_terminal_capture_error(&error) {
-                *state = PauseMemoryClearState::BaselinePoisoned;
-            } else if poison_on_cancel {
-                *state = PauseMemoryClearState::Idle;
-            }
-            Err(error)
-        }
-    }
 }
 
 /// A Firecracker microVM-backed sandbox instance.
@@ -1364,35 +1329,24 @@ impl FirecrackerSandbox {
             } else {
                 None
             };
-            let advance_baseline_dir = local_plan
-                .filter(|plan| plan.advance_baseline)
-                .map(|_| runtime_memory_dir.as_path());
-            let poison_on_cancel =
-                advance_baseline_dir.is_some() || self.memory_upper_needs_sealing;
-            let memory = guard_memory_mutation(
-                &mut self.pause_memory_clear_state,
-                poison_on_cancel,
-                capture_memory_snapshot(
-                    pid,
-                    &dirty,
-                    source,
-                    advance_baseline_dir,
-                    snapshot_dir,
-                    &ConfigManager::global_config()
-                        .memory_snapshot
-                        .overlaybd_global_config_path,
-                    OverlaybdCompactOutput::Raw,
-                    &mut self.memory_upper_needs_sealing,
-                    placement,
-                    canonicalized_runtime_owned_roots(),
-                    &mut self.memory_layers,
-                ),
+            let advance_baseline = local_plan.is_some_and(|plan| plan.advance_baseline);
+            let memory = capture_memory_snapshot(
+                pid,
+                &dirty,
+                source,
+                &runtime_memory_dir,
+                advance_baseline,
+                snapshot_dir,
+                &ConfigManager::global_config()
+                    .memory_snapshot
+                    .overlaybd_global_config_path,
+                OverlaybdCompactOutput::Raw,
+                &mut self.memory_upper_needs_sealing,
+                placement,
+                canonicalized_runtime_owned_roots(),
+                &mut self.memory_layers,
             )
             .await?;
-            if advance_baseline_dir.is_some() && self.paused_memory_image_config_path.is_none() {
-                self.paused_memory_image_config_path =
-                    Some(runtime_memory_dir.join("mem_image.json"));
-            }
             let rootfs = capture_disk_snapshot(
                 self.resources
                     .rootfs_runtime
@@ -4169,63 +4123,6 @@ mod tests {
             sandbox.pause_memory_clear_state,
             PauseMemoryClearState::Idle
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn guard_memory_mutation_poisons_on_cancellation_and_terminal_error() -> Result<()> {
-        use std::future::Future;
-        let temp = tempfile::tempdir()?;
-        let mut sandbox = test_sandbox_with_mock_api(temp.path(), temp.path().join("unused.sock"))?;
-        sandbox.pause_memory_clear_state = PauseMemoryClearState::PendingClear;
-
-        assert!(
-            guard_memory_mutation(&mut sandbox.pause_memory_clear_state, true, async {
-                Err::<(), _>(anyhow::anyhow!("transient failure"))
-            })
-            .await
-            .is_err()
-        );
-        assert_eq!(
-            sandbox.pause_memory_clear_state,
-            PauseMemoryClearState::Idle
-        );
-
-        assert!(
-            guard_memory_mutation(&mut sandbox.pause_memory_clear_state, true, async {
-                Err::<(), _>(SandboxCaptureError::terminal(anyhow::anyhow!("seal failed")).into())
-            })
-            .await
-            .is_err()
-        );
-        assert_eq!(
-            sandbox.pause_memory_clear_state,
-            PauseMemoryClearState::BaselinePoisoned
-        );
-        sandbox.pause_memory_clear_state = PauseMemoryClearState::Idle;
-
-        {
-            let mut fut = std::pin::pin!(guard_memory_mutation(
-                &mut sandbox.pause_memory_clear_state,
-                true,
-                std::future::pending::<Result<()>>(),
-            ));
-            let waker = futures::task::noop_waker();
-            assert!(fut
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(&waker))
-                .is_pending());
-        }
-        assert_eq!(
-            sandbox.pause_memory_clear_state,
-            PauseMemoryClearState::BaselinePoisoned
-        );
-        assert!(sandbox.resume().await.is_err());
-        assert!(SandboxBackend::pause(&mut sandbox)
-            .await
-            .unwrap_err()
-            .is_terminal());
-        sandbox.stop().await?;
         Ok(())
     }
 

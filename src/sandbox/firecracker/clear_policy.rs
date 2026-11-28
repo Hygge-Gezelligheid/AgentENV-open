@@ -13,8 +13,6 @@ pub(super) const DEFAULT_INCREMENTAL_LOCAL_CLEAR_MAX_RATIO: f64 = 0.75;
 const PAGE_SIZE_BYTES: u64 = 4096;
 const HIGH_RATIO_STREAK_TO_FALLBACK: u8 = 2;
 const CUMULATIVE_FALLBACK_SPAN: u8 = 8;
-const MIN_CUMULATIVE_BYTES_FOR_SAVING_FLOOR: u64 = 64 * 1024 * 1024;
-const MIN_SAVED_BYTES_FOR_CLEAR: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ClearPolicyMode {
@@ -244,11 +242,7 @@ impl DynamicClearPolicy {
                 } else {
                     self.last_capture_cleared = true;
                     if plan.is_incremental_observation {
-                        let high_ratio = plan.overlap_ratio >= self.max_ratio;
-                        let tiny_saving = plan.d_cum_bytes >= MIN_CUMULATIVE_BYTES_FOR_SAVING_FLOOR
-                            && plan.d_cum_bytes.saturating_sub(plan.dirty_bytes)
-                                < MIN_SAVED_BYTES_FOR_CLEAR;
-                        if high_ratio || tiny_saving {
+                        if plan.overlap_ratio >= self.max_ratio {
                             self.consecutive_high_ratio =
                                 self.consecutive_high_ratio.saturating_add(1);
                             if self.consecutive_high_ratio >= HIGH_RATIO_STREAK_TO_FALLBACK {
