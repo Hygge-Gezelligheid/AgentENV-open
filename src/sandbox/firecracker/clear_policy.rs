@@ -50,7 +50,7 @@ pub(super) struct LocalClearPlan {
     pub(super) advance_baseline: bool,
     pub(super) clear_after: bool,
     pub(super) reason: ClearDecisionReason,
-    pub(super) d_inc_bytes: u64,
+    pub(super) dirty_bytes: u64,
     pub(super) d_cum_bytes: u64,
     pub(super) overlap_ratio: f64,
     pub(super) is_incremental_observation: bool,
@@ -82,6 +82,10 @@ impl DynamicClearPolicy {
         }
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.enabled && self.supported
+    }
+
     /// Reset per-process dirty-page union and fallback state when the
     /// Firecracker process stops or starts fresh from a snapshot.
     pub(super) fn reset(&mut self) {
@@ -97,6 +101,9 @@ impl DynamicClearPolicy {
     pub(super) fn mark_unsupported(&mut self) {
         self.supported = false;
         self.last_capture_cleared = false;
+        self.page_union.clear();
+        self.page_union.shrink_to_fit();
+        self.cum_pages = 0;
         metrics::counter!(
             "agentenv_memory_snapshot_clear_decisions_total",
             "decision" => ClearDecisionReason::Unsupported.as_metric_label(),
@@ -112,26 +119,15 @@ impl DynamicClearPolicy {
         would_compact_next_delta: bool,
         pending_paused_upper: bool,
     ) -> LocalClearPlan {
-        let (d_inc_pages, new_pages) = self.project_dirty_pages(dirty);
-        let d_cum_pages = self.cum_pages.saturating_add(new_pages);
-        let d_inc_bytes = d_inc_pages.saturating_mul(PAGE_SIZE_BYTES);
-        let d_cum_bytes = d_cum_pages.saturating_mul(PAGE_SIZE_BYTES);
-        let overlap_ratio = if d_cum_bytes == 0 {
-            0.0
-        } else {
-            (d_inc_bytes as f64 / d_cum_bytes as f64).clamp(0.0, 1.0)
-        };
-        let is_incremental_observation = self.last_capture_cleared;
-
         if !self.enabled {
             return LocalClearPlan {
                 advance_baseline: false,
                 clear_after: false,
                 reason: ClearDecisionReason::Disabled,
-                d_inc_bytes,
-                d_cum_bytes,
-                overlap_ratio,
-                is_incremental_observation,
+                dirty_bytes: 0,
+                d_cum_bytes: 0,
+                overlap_ratio: 0.0,
+                is_incremental_observation: false,
             };
         }
         if !self.supported {
@@ -139,13 +135,25 @@ impl DynamicClearPolicy {
                 advance_baseline: false,
                 clear_after: false,
                 reason: ClearDecisionReason::Unsupported,
-                d_inc_bytes,
-                d_cum_bytes,
-                overlap_ratio,
-                is_incremental_observation,
+                dirty_bytes: 0,
+                d_cum_bytes: 0,
+                overlap_ratio: 0.0,
+                is_incremental_observation: false,
             };
         }
-        if d_inc_pages == 0 {
+
+        let (dirty_pages, new_pages) = self.project_dirty_pages(dirty);
+        let d_cum_pages = self.cum_pages.saturating_add(new_pages);
+        let dirty_bytes = dirty_pages.saturating_mul(PAGE_SIZE_BYTES);
+        let d_cum_bytes = d_cum_pages.saturating_mul(PAGE_SIZE_BYTES);
+        let overlap_ratio = if d_cum_bytes == 0 {
+            0.0
+        } else {
+            (dirty_bytes as f64 / d_cum_bytes as f64).clamp(0.0, 1.0)
+        };
+        let is_incremental_observation = self.last_capture_cleared;
+
+        if dirty_pages == 0 {
             let reason = match self.mode {
                 ClearPolicyMode::Incremental => ClearDecisionReason::IncrementalClear,
                 ClearPolicyMode::Cumulative { .. } => ClearDecisionReason::CumulativeFallback,
@@ -154,7 +162,7 @@ impl DynamicClearPolicy {
                 advance_baseline: false,
                 clear_after: false,
                 reason,
-                d_inc_bytes,
+                dirty_bytes,
                 d_cum_bytes,
                 overlap_ratio,
                 is_incremental_observation,
@@ -182,7 +190,7 @@ impl DynamicClearPolicy {
             advance_baseline,
             clear_after,
             reason,
-            d_inc_bytes,
+            dirty_bytes,
             d_cum_bytes,
             overlap_ratio,
             is_incremental_observation,
@@ -196,12 +204,23 @@ impl DynamicClearPolicy {
         dirty: &DirtyMemoryRanges,
         plan: &LocalClearPlan,
     ) {
+        if matches!(
+            plan.reason,
+            ClearDecisionReason::Disabled | ClearDecisionReason::Unsupported
+        ) {
+            self.last_capture_cleared = false;
+            metrics::counter!(
+                "agentenv_memory_snapshot_clear_decisions_total",
+                "decision" => plan.reason.as_metric_label(),
+            )
+            .increment(1);
+            return;
+        }
+
         self.absorb_dirty_pages(dirty);
 
         match plan.reason {
-            ClearDecisionReason::Disabled | ClearDecisionReason::Unsupported => {
-                self.last_capture_cleared = false;
-            }
+            ClearDecisionReason::Disabled | ClearDecisionReason::Unsupported => unreachable!(),
             ClearDecisionReason::CumulativeFallback => {
                 if let ClearPolicyMode::Cumulative { remaining } = &mut self.mode {
                     *remaining = remaining.saturating_sub(1);
@@ -220,14 +239,14 @@ impl DynamicClearPolicy {
                 self.last_capture_cleared = true;
             }
             ClearDecisionReason::IncrementalClear => {
-                if plan.d_inc_bytes == 0 {
+                if plan.dirty_bytes == 0 {
                     self.consecutive_high_ratio = 0;
                 } else {
                     self.last_capture_cleared = true;
                     if plan.is_incremental_observation {
                         let high_ratio = plan.overlap_ratio >= self.max_ratio;
                         let tiny_saving = plan.d_cum_bytes >= MIN_CUMULATIVE_BYTES_FOR_SAVING_FLOOR
-                            && plan.d_cum_bytes.saturating_sub(plan.d_inc_bytes)
+                            && plan.d_cum_bytes.saturating_sub(plan.dirty_bytes)
                                 < MIN_SAVED_BYTES_FOR_CLEAR;
                         if high_ratio || tiny_saving {
                             self.consecutive_high_ratio =
@@ -246,13 +265,17 @@ impl DynamicClearPolicy {
             }
         }
 
-        metrics::histogram!("agentenv_memory_snapshot_dirty_incremental_bytes")
-            .record(plan.d_inc_bytes as f64);
+        metrics::histogram!("agentenv_memory_snapshot_dirty_exported_bytes")
+            .record(plan.dirty_bytes as f64);
         metrics::histogram!("agentenv_memory_snapshot_dirty_cumulative_bytes")
             .record(plan.d_cum_bytes as f64);
-        if plan.is_incremental_observation && plan.d_cum_bytes > 0 {
-            metrics::histogram!("agentenv_memory_snapshot_dirty_overlap_ratio")
-                .record(plan.overlap_ratio);
+        if plan.is_incremental_observation {
+            metrics::histogram!("agentenv_memory_snapshot_dirty_incremental_bytes")
+                .record(plan.dirty_bytes as f64);
+            if plan.d_cum_bytes > 0 {
+                metrics::histogram!("agentenv_memory_snapshot_dirty_overlap_ratio")
+                    .record(plan.overlap_ratio);
+            }
         }
         metrics::counter!(
             "agentenv_memory_snapshot_clear_decisions_total",
@@ -264,8 +287,11 @@ impl DynamicClearPolicy {
     /// Record dirty pages observed during an operation that did not clear
     /// Firecracker's dirty bitmap (e.g. pause or Distributed snapshot).
     pub(super) fn record_dirty_without_clear(&mut self, dirty: &DirtyMemoryRanges) {
-        self.absorb_dirty_pages(dirty);
         self.last_capture_cleared = false;
+        if !self.is_active() {
+            return;
+        }
+        self.absorb_dirty_pages(dirty);
     }
 
     fn project_dirty_pages(&self, dirty: &DirtyMemoryRanges) -> (u64, u64) {
@@ -394,16 +420,20 @@ mod tests {
         }
 
         // Next 8 rounds run in cumulative fallback without advancing or clearing.
-        for _ in 0..CUMULATIVE_FALLBACK_SPAN {
+        // Only the first fallback round follows a cleared capture; subsequent
+        // fallback rounds observe cumulative dirty pages (not single-round deltas).
+        for round in 0..CUMULATIVE_FALLBACK_SPAN {
             let p = policy.plan_local_capture(&full, false, false);
             assert_eq!(p.reason, ClearDecisionReason::CumulativeFallback);
             assert!(!p.advance_baseline && !p.clear_after);
+            assert_eq!(p.is_incremental_observation, round == 0);
             policy.commit_local_capture(&full, &p);
         }
 
         // Round after fallback span runs a single probe CLEAR and returns to Incremental.
         let probe = policy.plan_local_capture(&full, false, false);
         assert_eq!(probe.reason, ClearDecisionReason::ProbeClear);
+        assert!(!probe.is_incremental_observation);
         assert!(probe.advance_baseline && probe.clear_after);
         policy.commit_local_capture(&full, &probe);
 
@@ -449,19 +479,32 @@ mod tests {
 
     #[test]
     fn disabled_unsupported_and_reset_behaviors() {
-        let disabled = DynamicClearPolicy::new(false, 0.75);
+        let mut disabled = DynamicClearPolicy::new(false, 0.75);
         let d = dirty_range_mib(512, 0, 64);
         let p = disabled.plan_local_capture(&d, false, false);
         assert_eq!(p.reason, ClearDecisionReason::Disabled);
         assert!(!p.advance_baseline && !p.clear_after);
+        assert_eq!(p.dirty_bytes, 0);
+        assert_eq!(p.d_cum_bytes, 0);
+        disabled.commit_local_capture(&d, &p);
+        disabled.record_dirty_without_clear(&d);
+        assert!(disabled.page_union.is_empty());
+        assert_eq!(disabled.cum_pages, 0);
 
         let mut policy = DynamicClearPolicy::new(true, 0.75);
         let p1 = policy.plan_local_capture(&d, false, false);
         policy.commit_local_capture(&d, &p1);
+        assert!(policy.cum_pages > 0);
         policy.mark_unsupported();
+        assert!(policy.page_union.is_empty());
+        assert_eq!(policy.cum_pages, 0);
         let p2 = policy.plan_local_capture(&d, false, false);
         assert_eq!(p2.reason, ClearDecisionReason::Unsupported);
         assert!(!p2.advance_baseline && !p2.clear_after);
+        policy.commit_local_capture(&d, &p2);
+        policy.record_dirty_without_clear(&d);
+        assert!(policy.page_union.is_empty());
+        assert_eq!(policy.cum_pages, 0);
 
         // Reset clears dirty union/mode while keeping unsupported flag.
         policy.reset();

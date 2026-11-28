@@ -1341,18 +1341,21 @@ impl FirecrackerSandbox {
             let local_plan = if placement == SnapshotPlacement::Local
                 && self.launch.common().track_dirty_pages
             {
-                let runtime_config = runtime_memory_dir.join("mem_image.json");
-                let roots = runtime_owned_roots_for_live_config(
-                    canonicalized_runtime_owned_roots(),
-                    &runtime_config,
-                );
-                let probe = overlaybd::layer::LayerFile::sealed_sparse(
-                    runtime_memory_dir.join("mem_overlaybd/probe.commit"),
-                    uuid::Uuid::nil(),
-                );
-                let would_compact_next_delta =
+                let would_compact_next_delta = if self.clear_policy.is_active() {
+                    let runtime_config = runtime_memory_dir.join("mem_image.json");
+                    let roots = runtime_owned_roots_for_live_config(
+                        canonicalized_runtime_owned_roots(),
+                        &runtime_config,
+                    );
+                    let probe = overlaybd::layer::LayerFile::sealed_sparse(
+                        runtime_memory_dir.join("mem_overlaybd/probe.commit"),
+                        uuid::Uuid::nil(),
+                    );
                     snapshot_compaction_range(&self.memory_layers, &roots, Some(&probe), false)
-                        .is_some();
+                        .is_some()
+                } else {
+                    false
+                };
                 Some(self.clear_policy.plan_local_capture(
                     &dirty,
                     would_compact_next_delta,
