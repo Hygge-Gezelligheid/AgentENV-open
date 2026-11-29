@@ -22,6 +22,7 @@ use overlaybd::index_file::{checkpoint_sparse_index, open_file_rw};
 use overlaybd::layer::{export_sparse_layer, LayerFile};
 use overlaybd::virtual_file::VirtualFile;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
@@ -95,14 +96,74 @@ fn same_layer_identity(left: &LayerSource, right: &LayerSource) -> bool {
     }
 }
 
+/// Removes newly created runtime layer files if `advance_runtime_memory_baseline`
+/// returns an error or is cancelled before committing `base_layers`.
+struct CreatedLayerGuard {
+    paths: Vec<PathBuf>,
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CreatedLayerGuard {
+    fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            armed: true,
+        }
+    }
+
+    fn cancelled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.paths.clear();
+    }
+}
+
+impl Drop for CreatedLayerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        for path in self.paths.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Atomically retain `source` at `dest` via hard link, falling back to a
 /// sparse-preserving copy into a temporary file followed by atomic rename so a
 /// partial cross-filesystem copy can never be observed at `dest`.
-async fn retain_runtime_layer(source: &Path, dest: &Path) -> Result<()> {
+async fn retain_runtime_layer(
+    source: &Path,
+    dest: &Path,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<()> {
     let source = source.to_path_buf();
     let dest = dest.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            anyhow::bail!("runtime layer retain cancelled");
+        }
         if std::fs::hard_link(&source, &dest).is_ok() {
+            if cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                let _ = std::fs::remove_file(&dest);
+                anyhow::bail!("runtime layer retain cancelled");
+            }
             return Ok(());
         }
         let parent = dest.parent().context("runtime layer has no parent")?;
@@ -111,9 +172,23 @@ async fn retain_runtime_layer(source: &Path, dest: &Path) -> Result<()> {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err.into());
         }
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            let _ = std::fs::remove_file(&temp_path);
+            anyhow::bail!("runtime layer retain cancelled");
+        }
         if let Err(err) = std::fs::rename(&temp_path, &dest) {
             let _ = std::fs::remove_file(&temp_path);
             return Err(err.into());
+        }
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!("runtime layer retain cancelled");
         }
         Ok(())
     })
@@ -126,8 +201,8 @@ async fn retain_runtime_layer(source: &Path, dest: &Path) -> Result<()> {
 ///
 /// Unchanged runtime layers (both `File` and `Referenced` with `local_file`)
 /// keep their existing runtime paths (O(1) per new layer). Any failure or
-/// cancellation before `*base_layers = next` cleans up newly created files and
-/// leaves the prior baseline intact and recoverable.
+/// cancellation before `*base_layers = next` cleans up newly created files via
+/// a drop guard and leaves the prior baseline intact and recoverable.
 async fn advance_runtime_memory_baseline(
     runtime_dir: &Path,
     snapshot_dir: &Path,
@@ -140,60 +215,53 @@ async fn advance_runtime_memory_baseline(
         std::fs::canonicalize(snapshot_dir).unwrap_or_else(|_| snapshot_dir.to_path_buf());
 
     let mut next = snapshot_layers.clone();
-    let mut created = Vec::new();
-    let prepare = async {
-        for (index, layer) in next.layers.iter_mut().enumerate() {
-            let Some(path) = layer.path() else {
-                continue;
-            };
-            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            if !resolved.starts_with(&snapshot_root) {
-                continue;
+    let mut created = CreatedLayerGuard::new();
+    for (index, layer) in next.layers.iter_mut().enumerate() {
+        let Some(path) = layer.path() else {
+            continue;
+        };
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !resolved.starts_with(&snapshot_root) {
+            continue;
+        }
+        if let Some(prev_path) = base_layers
+            .layers
+            .get(index)
+            .filter(|prev| same_layer_identity(prev, layer))
+            .and_then(LayerSource::path)
+            .filter(|prev_path| {
+                let prev_resolved =
+                    std::fs::canonicalize(prev_path).unwrap_or_else(|_| prev_path.to_path_buf());
+                !prev_resolved.starts_with(&snapshot_root)
+            })
+        {
+            layer.relocate_file(prev_path.to_path_buf());
+            continue;
+        }
+        let file_name = match layer {
+            LayerSource::File(file) => format!("layer-{}.commit", file.uuid),
+            LayerSource::Referenced { .. } => {
+                format!("ref-{index}-{}.commit", uuid::Uuid::new_v4())
             }
-            if let Some(prev_path) = base_layers
-                .layers
-                .get(index)
-                .filter(|prev| same_layer_identity(prev, layer))
-                .and_then(LayerSource::path)
-                .filter(|prev_path| {
-                    let prev_resolved = std::fs::canonicalize(prev_path)
-                        .unwrap_or_else(|_| prev_path.to_path_buf());
-                    !prev_resolved.starts_with(&snapshot_root)
-                })
-            {
-                layer.relocate_file(prev_path.to_path_buf());
-                continue;
-            }
-            let file_name = match layer {
-                LayerSource::File(file) => format!("layer-{}.commit", file.uuid),
-                LayerSource::Referenced { .. } => {
-                    format!("ref-{index}-{}.commit", uuid::Uuid::new_v4())
-                }
-            };
-            let dest = mem_dir.join(file_name);
-            retain_runtime_layer(&resolved, &dest).await?;
+        };
+        let dest = mem_dir.join(file_name);
+        let existed_before = dest.exists();
+        retain_runtime_layer(&resolved, &dest, Some(created.cancelled())).await?;
+        if !existed_before {
             created.push(dest.clone());
-            layer.relocate_file(dest);
         }
-        let config_path = runtime_dir.join("mem_image.json");
-        if config_path.exists() {
-            let mut image = load_image_config(&config_path)?;
-            let projected = next.to_runtime_config();
-            image.lowers = projected.lowers;
-            image.repo_blob_url = projected.repo_blob_url;
-            write_image_config(&config_path, &image, "advanced memory base")?;
-        }
-        Ok::<(), anyhow::Error>(())
+        layer.relocate_file(dest);
     }
-    .await;
-
-    if let Err(err) = prepare {
-        for path in created {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-        return Err(err);
+    let config_path = runtime_dir.join("mem_image.json");
+    if config_path.exists() {
+        let mut image = load_image_config(&config_path)?;
+        let projected = next.to_runtime_config();
+        image.lowers = projected.lowers;
+        image.repo_blob_url = projected.repo_blob_url;
+        write_image_config(&config_path, &image, "advanced memory base")?;
     }
 
+    created.disarm();
     let previous: Vec<_> = base_layers
         .layers
         .iter()
@@ -247,10 +315,11 @@ pub(super) async fn capture_memory_snapshot(
     let mut roots = base_image_config_path
         .map(|path| runtime_owned_roots_for_live_config(owned_roots, path))
         .unwrap_or_else(|| owned_roots.to_vec());
-    let runtime_root = std::fs::canonicalize(runtime_memory_dir)
-        .unwrap_or_else(|_| runtime_memory_dir.to_path_buf());
-    if !roots.contains(&runtime_root) {
-        roots.push(runtime_root.clone());
+    let runtime_mem_dir = runtime_memory_dir.join("mem_overlaybd");
+    let runtime_mem_root =
+        std::fs::canonicalize(&runtime_mem_dir).unwrap_or_else(|_| runtime_mem_dir.clone());
+    if !roots.contains(&runtime_mem_root) {
+        roots.push(runtime_mem_root.clone());
     }
 
     if *upper_needs_sealing {
@@ -281,7 +350,7 @@ pub(super) async fn capture_memory_snapshot(
             };
             let resolved =
                 std::fs::canonicalize(&source.path).unwrap_or_else(|_| source.path.clone());
-            if !has_paused_upper && !resolved.starts_with(&runtime_root) {
+            if !has_paused_upper && !resolved.starts_with(&runtime_mem_root) {
                 continue;
             }
             let destination = source.path.with_extension("published.commit");
@@ -1611,7 +1680,7 @@ mod tests {
         fs::write(&src, b"complete-layer-bytes")?;
         fs::write(&dest, b"stale-partial")?;
 
-        retain_runtime_layer(&src, &dest).await?;
+        retain_runtime_layer(&src, &dest, None).await?;
         assert_eq!(fs::read(&dest)?, b"complete-layer-bytes");
         for entry in fs::read_dir(temp.path())? {
             let name = entry?.file_name();
@@ -1620,11 +1689,176 @@ mod tests {
 
         // Failed retain leaves existing dest untouched and cleans temp files.
         assert!(
-            retain_runtime_layer(&temp.path().join("missing.commit"), &dest)
+            retain_runtime_layer(&temp.path().join("missing.commit"), &dest, None)
                 .await
                 .is_err()
         );
         assert_eq!(fs::read(&dest)?, b"complete-layer-bytes");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn advance_runtime_memory_baseline_cleans_up_created_links_on_cancel() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let runtime = temp.path().join("runtime");
+        let mem_dir = runtime.join("mem_overlaybd");
+        fs::create_dir_all(&mem_dir)?;
+        let snap = temp.path().join("snap");
+        fs::create_dir_all(&snap)?;
+
+        let mut snapshot_layers = LayerChain::default();
+        for i in 0..8 {
+            let path = snap.join(format!("delta-{i}.commit"));
+            fs::write(&path, format!("layer-{i}"))?;
+            snapshot_layers
+                .layers
+                .push(LayerSource::File(LayerFile::sealed_sparse(
+                    path,
+                    uuid::Uuid::new_v4(),
+                )));
+        }
+
+        let mut base_layers = LayerChain::default();
+        {
+            use std::future::Future;
+
+            let mut fut = Box::pin(advance_runtime_memory_baseline(
+                &runtime,
+                &snap,
+                &snapshot_layers,
+                &mut base_layers,
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut observed_partial = false;
+            for _ in 0..50 {
+                let poll = fut.as_mut().poll(&mut cx);
+                assert!(
+                    poll.is_pending(),
+                    "future should not finish before we cancel mid-advance"
+                );
+                let count = fs::read_dir(&mem_dir)?.count();
+                if count > 0 {
+                    observed_partial = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert!(
+                observed_partial,
+                "expected at least one linked runtime layer before cancellation"
+            );
+            // Dropping `fut` here simulates task cancellation after partial progress.
+        }
+
+        // Let any in-flight spawn_blocking task observe the cancellation flag and exit.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(base_layers.layers.is_empty());
+        let remaining: Vec<_> = fs::read_dir(&mem_dir)?
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "cancelled advance_runtime_memory_baseline leaked files: {remaining:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_memory_snapshot_disabled_clear_preserves_rc1_behavior() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let global_config_path = &crate::cfg::ConfigManager::global_config()
+            .memory_snapshot
+            .overlaybd_global_config_path;
+        // Put an external base layer directly under `runtime_memory_dir/external`
+        // to verify disabled CLEAR never treats sibling directories as runtime-owned.
+        let external_dir = temp.path().join("external");
+        fs::create_dir_all(&external_dir)?;
+        let base_path = external_dir.join("base.commit");
+        prepare_sparse_memory_upper(&base_path, 4096 * 2)?;
+        let base_file = LocalFile::open_rw(&base_path, false)?;
+        overlaybd::index_file::write_sparse_upper(&base_file, 0, &[0x44; 4096]).await?;
+        checkpoint_sparse_index(
+            &base_path.with_extension("index"),
+            vec![Segment::new(0, (4096 / OVERLAYBD_ALIGNMENT) as u32)],
+        )
+        .await?;
+        let base_rw = open_file_rw(
+            Arc::new(base_file),
+            Some(Arc::new(LocalFile::open_rw(
+                base_path.with_extension("index"),
+                false,
+            )?)),
+        )
+        .await?;
+        let base_uuid = base_rw.get_uuid(0)?;
+        base_rw.close_seal().await?;
+        fs::remove_file(base_path.with_extension("index"))?;
+
+        let mut layers = LayerChain::from(vec![LayerSource::File(LayerFile::sealed_sparse(
+            base_path.clone(),
+            base_uuid,
+        ))]);
+        let mut upper_needs_sealing = false;
+        let mut allocation = vec![0u8; 4096 * 3];
+        let offset = (4096 - allocation.as_ptr() as usize % 4096) % 4096;
+        let page = &mut allocation[offset..offset + 4096];
+        page.fill(0x99);
+        let dirty = DirtyMemoryRanges {
+            page_size: 4096,
+            memory_size: 4096 * 2,
+            ranges: vec![DirtyMemoryRange {
+                base_host_virt_addr: page.as_ptr() as i64,
+                image_offset: 4096,
+                length: 4096,
+            }],
+        };
+
+        // Local capture with advance_baseline = false must leave base_layers untouched
+        // and avoid creating `runtime_memory_dir/mem_overlaybd`.
+        let local_snap = capture_memory_snapshot(
+            Pid::this(),
+            &dirty,
+            None,
+            temp.path(),
+            false,
+            &temp.path().join("local-snap"),
+            global_config_path,
+            OverlaybdCompactOutput::Raw,
+            &mut upper_needs_sealing,
+            SnapshotPlacement::Local,
+            &[],
+            &mut layers,
+        )
+        .await?;
+        assert_eq!(local_snap.layers.layers.len(), 2);
+        assert_eq!(layers.layers.len(), 1);
+        assert_eq!(layers.layers[0].path(), Some(base_path.as_path()));
+        assert!(!temp.path().join("mem_overlaybd").exists());
+
+        // Distributed capture without paused upper must not rewrite external sparse
+        // base layers outside `runtime_memory_dir/mem_overlaybd`.
+        let dist_snap = capture_memory_snapshot(
+            Pid::this(),
+            &dirty,
+            None,
+            temp.path(),
+            false,
+            &temp.path().join("dist-snap"),
+            global_config_path,
+            OverlaybdCompactOutput::Raw,
+            &mut upper_needs_sealing,
+            SnapshotPlacement::Distributed,
+            &[],
+            &mut layers,
+        )
+        .await?;
+        assert_eq!(dist_snap.layers.layers.len(), 2);
+        assert_eq!(layers.layers.len(), 1);
+        assert_eq!(layers.layers[0].path(), Some(base_path.as_path()));
+        assert!(base_path.exists());
+        assert!(!base_path.with_extension("published.commit").exists());
+        assert!(!temp.path().join("mem_overlaybd").exists());
         Ok(())
     }
 }

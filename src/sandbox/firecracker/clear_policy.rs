@@ -2,9 +2,13 @@
 //!
 //! Tracks the cumulative 4 KiB dirty-page union (`D_cum`) across a Firecracker
 //! process lifecycle so each incremental Local snapshot can measure its true
-//! overlap ratio `D_inc / D_cum`. When consecutive captures overwrite most of
-//! the cumulative working set (making layering unrewarding), the policy
-//! temporarily pauses CLEAR for a bounded cumulative span before probing again.
+//! overlap ratio `D_inc / D_cum`. `D_cum` intentionally retains boot-time and
+//! historical cold dirty pages because cumulative fallback re-exports that exact
+//! full union on every capture; `D_inc / D_cum` therefore reflects the actual
+//! write-volume ratio of staying in CLEAR mode versus falling back. When
+//! consecutive captures overwrite most of the cumulative working set (making
+//! layering unrewarding), the policy temporarily pauses CLEAR for a bounded
+//! cumulative span before probing again.
 
 use firecracker_client::models::DirtyMemoryRanges;
 
