@@ -246,10 +246,10 @@ async fn advance_runtime_memory_baseline(
         };
         let dest = mem_dir.join(file_name);
         let existed_before = dest.exists();
-        retain_runtime_layer(&resolved, &dest, Some(created.cancelled())).await?;
         if !existed_before {
             created.push(dest.clone());
         }
+        retain_runtime_layer(&resolved, &dest, Some(created.cancelled())).await?;
         layer.relocate_file(dest);
     }
     let config_path = runtime_dir.join("mem_image.json");
