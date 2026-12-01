@@ -531,6 +531,8 @@ components:
         - endAt
         - state
         - envdVersion
+        - pausedRetentionSeconds
+        - expiresAt
       properties:
         templateID:
           type: string
@@ -580,6 +582,25 @@ components:
           $ref: "#/components/schemas/SandboxNetworkConfig"
         lifecycle:
           $ref: "#/components/schemas/SandboxLifecycle"
+        pausedRetentionSeconds:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Seconds the sandbox may stay paused and unused before it is
+            deleted. Always null, because AgentENV does not implement paused
+            retention. A paused sandbox can still be deleted at its timeout
+            deadline, see expiresAt.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Deadline after which AgentENV deletes the paused sandbox. Set only
+            for a paused sandbox that is deleted on timeout (autoPause false)
+            and has a deadline. It is the timeout deadline of the sandbox, the
+            same value as endAt, and a pause does not restart it. Null for
+            every other sandbox.
         volumeMounts:
           type: array
           items:
@@ -597,6 +618,8 @@ components:
         - endAt
         - state
         - envdVersion
+        - pausedRetentionSeconds
+        - expiresAt
       properties:
         templateID:
           type: string
@@ -631,6 +654,25 @@ components:
           $ref: "#/components/schemas/SandboxState"
         envdVersion:
           $ref: "#/components/schemas/EnvdVersion"
+        pausedRetentionSeconds:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Seconds the sandbox may stay paused and unused before it is
+            deleted. Always null, because AgentENV does not implement paused
+            retention. A paused sandbox can still be deleted at its timeout
+            deadline, see expiresAt.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Deadline after which AgentENV deletes the paused sandbox. Set only
+            for a paused sandbox that is deleted on timeout (autoPause false)
+            and has a deadline. It is the timeout deadline of the sandbox, the
+            same value as endAt, and a pause does not restart it. Null for
+            every other sandbox.
         volumeMounts:
           type: array
           items:
@@ -1693,12 +1735,42 @@ components:
       required:
         - name
 
+    ImagePullRequest:
+      type: object
+      description: AgentENV extension.
+      properties:
+        image:
+          type: string
+          description: >-
+            Registry image reference, such as `python:3.12` or
+            `docker.io/library/python:3.12`. Short references resolve as for
+            cold starts.
+      required:
+        - image
+
+    PulledImage:
+      type: object
+      description: AgentENV extension. A pulled image published to the shared repository.
+      properties:
+        image:
+          type: string
+          description: >-
+            Reference to the published copy, usable as a sandbox image
+            reference, such as `aenv/docker.io/library/python:3.12`.
+        imageDigest:
+          type: string
+          description: Digest of the published image.
+      required:
+        - image
+        - imageDigest
+
 tags:
   - name: admin
   - name: templates
   - name: sandboxes
   - name: snapshots
   - name: volumes
+  - name: images
 
 paths:
   /health:
@@ -3187,6 +3259,46 @@ paths:
       responses:
         "204":
           description: Successfully deleted a team volume
+        "401":
+          $ref: "#/components/responses/401"
+        "404":
+          $ref: "#/components/responses/404"
+        "409":
+          $ref: "#/components/responses/409"
+        "500":
+          $ref: "#/components/responses/500"
+
+  /images:
+    post:
+      summary: Pull and publish an image
+      description: >-
+        AgentENV extension. Pulls a standard OCI image from a registry and
+        publishes it to the shared repository as `aenv/<host>/<path>:<tag>`,
+        regardless of `publish_pulled_images` and `publish_pulled_registries`.
+        An unchanged image is not published again. The image must be
+        referenced by tag from a registry host without a port.
+      tags: [images]
+      security:
+        - ApiKeyAuth: []
+        - AuthProviderBearerAuth: []
+          AuthProviderTeamAuth: []
+        - AdminApiKeyAuth: []
+          AdminTeamAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImagePullRequest"
+      responses:
+        "200":
+          description: Successfully published the image
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PulledImage"
+        "400":
+          $ref: "#/components/responses/400"
         "401":
           $ref: "#/components/responses/401"
         "404":
