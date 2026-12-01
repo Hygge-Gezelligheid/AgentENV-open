@@ -1,0 +1,25 @@
+{
+  "branches": {
+    "coverage": "-",
+    "missed": 0,
+    "total": 0
+  },
+  "functions": {
+    "coverage": "78.51%",
+    "missed": 1540,
+    "total": 7166
+  },
+  "generated_at": "2026-12-01T16:11:58Z",
+  "lines": {
+    "coverage": "81.03%",
+    "missed": 11479,
+    "total": 60502
+  },
+  "package": "workspace",
+  "regions": {
+    "coverage": "77.55%",
+    "missed": 14194,
+    "total": 63228
+  },
+  "run_url": "https://github.com/Hygge-Gezelligheid/AgentENV-open/actions/runs/46682313153"
+}
