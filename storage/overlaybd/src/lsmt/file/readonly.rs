@@ -19,38 +19,6 @@ use storage_util::CompactWriter;
 
 const MAX_CONCURRENT_SEGMENT_READS: usize = 32;
 
-#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
-fn prepare_fragment_destination(dst: &mut [u8]) {
-    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let page = *PAGE_SIZE.get_or_init(|| {
-        // SAFETY: sysconf takes no pointers.
-        usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
-    });
-    if !page.is_power_of_two() {
-        return;
-    }
-    let skip = dst.as_ptr().align_offset(page);
-    let pages = dst.len().saturating_sub(skip) / page;
-    if pages == 0 {
-        return;
-    }
-    let full = &mut dst[skip..skip + pages * page];
-    let middle = full[pages / 2 * page..].as_mut_ptr();
-    let mut resident = 0;
-    // SAFETY: middle starts one complete aligned page, which needs one status byte.
-    if unsafe { libc::mincore(middle.cast(), page, &mut resident) } == 0 && resident & 1 == 0 {
-        // SAFETY: only complete pages inside the exclusively borrowed slice are populated.
-        // A failed hint leaves the normal destination fault handling in place.
-        unsafe {
-            libc::madvise(
-                full.as_mut_ptr().cast(),
-                full.len(),
-                libc::MADV_POPULATE_WRITE,
-            );
-        }
-    }
-}
-
 pub struct LSMTReadOnlyFile {
     pub(super) index: Arc<dyn LogIndex>,
     pub(super) index_view: Option<Arc<ReadOnlyIndex>>,
@@ -361,9 +329,6 @@ impl LSMTReadOnlyFile {
                         .downcast_ref::<crate::backend::local::LocalFile>()
                         .filter(|file| file.is_buffered())
                 };
-                if ops.len() >= 8 && step_buf.len() >= 64 * 1024 && cached_file(&ops[0]).is_some() {
-                    prepare_fragment_destination(step_buf);
-                }
                 // Only consume complete cache hits. Retry a short read or miss from
                 // its original offset in the bounded async batch below.
                 let hits = ops
